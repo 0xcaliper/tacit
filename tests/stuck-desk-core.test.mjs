@@ -71,10 +71,10 @@ test('script-path note spends never trace clean', async () => {
   const ask = live({ cache, c0Outpoints: [f.exit + ':0'], fetchTx: () => ({ ...j, confirmations: 9 }) });
   assert.equal((await ask(f.child + ':0')).stuckClass, 'other_unprovable');
 });
-test('axfer skips both funding vins but SINGLE does not bind, shared reads are bounded', async () => {
+test('axfer (0x26) skips both funding vins and is exempt from SINGLE bind check per reflect.rs, shared reads are bounded', async () => {
   const seen = [], ask = live({ fetchTx: (k) => { seen.push(k); return read(k); }, fetchTxHex: (k) => fix[k].hex });
   const a = ask(purchase + ':0'); assert.equal(a, ask(purchase + ':0'));
-  assert.deepEqual([await a, seen], [{ status: 'stuck', reason: 'other_unprovable', stuckClass: 'other_unprovable', exitTxid: purchase, hopsTraced: 2 }, [purchase, id('6837'), id('9981')]]);
+  assert.deepEqual([await a, seen], [{ status: 'clean', reason: 'traced_to_etch', hopsTraced: 2 }, [purchase, id('6837'), id('9981')]]);
   assert.equal((await live({ maxNodesFetched: 1, fetchTxHex: (k) => fix[k].hex })(purchase + ':0')).reason, 'node_budget');
   assert.equal((await live({ timeBudgetMs: 5, fetchTx: () => new Promise(() => {}) })(exit + ':0')).reason, 'timeout');
 });

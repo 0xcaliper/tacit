@@ -46,26 +46,48 @@ function rangesOf(list) {
   });
   return (addr) => { const a = ipNum(addr); return !!a && nets.some((r) => r.bits === a.bits && a.n >> r.shift === r.net); };
 }
+// Loopback peers trusted by default when trustProxy is enabled; override with trustedProxies (exact IP, CIDR, or '*').
+export const DEFAULT_TRUSTED_PROXIES = Object.freeze(['127.0.0.1', '::1', '::ffff:127.0.0.1']);
+function peerMatcher(list) {
+  const entries = Array.isArray(list) ? list : [list];
+  if (entries.some((x) => String(x).trim() === '*')) return () => true;
+  const nets = entries.map((c) => {
+    const s = String(c).trim();
+    const slash = s.indexOf('/');
+    const ip = slash === -1 ? s : s.slice(0, slash);
+    const a = ipNum(ip);
+    const l = slash === -1 ? (a ? a.bits : NaN) : Number(s.slice(slash + 1));
+    if (!a || !Number.isInteger(l) || l < 0 || l > a.bits) throw new Error(`trustedProxies: "${c}" is not an address or range`);
+    const shift = BigInt(a.bits - l);
+    return { bits: a.bits, shift, net: a.n >> shift };
+  });
+  return (addr) => { const a = ipNum(addr); return !!a && nets.some((r) => r.bits === a.bits && a.n >> r.shift === r.net); };
+}
 // Where the client's address is read behind a proxy (`trustProxy`, or a `clientIp` rule):
 //   { header: 'x-forwarded-for', hops, proxies }  the list each proxy adds an entry to the end of; the entries before the ones the proxies added are the
 //     client's own and are not read. The client is the entry `hops` from the right (1: the last one). With `proxies` ('cloudflare', or address ranges)
 //     an entry is passed over only when it is one of theirs, so a request that came in some other way is counted by the address that connected.
 //     On Render (behind Cloudflare) its edge adds the address it accepted and Render adds the edge's own: the client is 2 from the right.
 //   { header: '<name>' }  one header holding one address, for a proxy that always sets it itself.
+// Forwarded headers are parsed only when req.socket.remoteAddress matches `trustedProxies` (loopback by default).
 // `trustProxy` alone is RENDER_CLIENT_IP. No other header (True-Client-IP, X-Real-IP) is read unless it is named.
 export const RENDER_CLIENT_IP = Object.freeze({ header: 'x-forwarded-for', hops: 2, proxies: 'cloudflare' });
-export function clientRule({ trustProxy = false, clientIp = null } = {}) {
+export function clientRule({ trustProxy = false, clientIp = null, trustedProxies = null } = {}) {
   if (!clientIp && !trustProxy) return null;
   const c = clientIp || RENDER_CLIENT_IP, header = String(c.header || 'x-forwarded-for').toLowerCase(), hops = c.hops == null ? 1 : Number(c.hops);
   if (!/^[a-z0-9-]+$/.test(header)) throw new Error(`clientIp.header: "${c.header}" is not a header name`);
   if (!Number.isInteger(hops) || hops < 1 || hops > 8) throw new Error('clientIp.hops must be 1 to 8');
   const proxies = c.proxies == null ? null : rangesOf(c.proxies === 'cloudflare' ? CLOUDFLARE : Array.isArray(c.proxies) ? c.proxies : [c.proxies]);
-  return { header, hops, proxies };
+  const peers = trustedProxies != null ? trustedProxies : c.trustedProxies != null ? c.trustedProxies : DEFAULT_TRUSTED_PROXIES;
+  const trustedPeer = peerMatcher(peers);
+  return { header, hops, proxies, trustedPeer };
 }
-// Who is asking: the socket's address, or behind a proxy the address its rule reads (the socket's when that is missing or not an address).
+// Who is asking: the socket's address, or behind a trusted proxy the address its rule reads (the socket's when that is missing or not an address).
 export function clientOf(req, rule) {
-  const direct = ipKey(req.socket.remoteAddress || 'unknown');
+  const peer = (req.socket && req.socket.remoteAddress) || 'unknown';
+  const direct = ipKey(peer);
   if (!rule) return direct;
+  if (rule.trustedPeer && !rule.trustedPeer(peer)) return direct;
   const raw = req.headers[rule.header];
   const list = String(Array.isArray(raw) ? raw.join(',') : raw || '').split(',').map((x) => x.trim()).filter(Boolean);
   if (rule.header !== 'x-forwarded-for') return list.length === 1 && ipNum(list[0]) ? ipKey(list[0]) : direct;
@@ -74,8 +96,8 @@ export function clientOf(req, rule) {
   return i >= 0 && ipNum(list[i]) ? ipKey(list[i]) : direct;
 }
 
-export function makeHttpServer({ handle, origins = [], maxBody = 65536, limits = { default: [60, 60], offer: [6, 60] }, trustProxy = false, clientIp = null, kindOf = (method, path) => (path === '/offer' ? 'offer' : 'default'), log = null }) {
-  const rule = clientRule({ trustProxy, clientIp });
+export function makeHttpServer({ handle, origins = [], maxBody = 65536, limits = { default: [60, 60], offer: [6, 60] }, trustProxy = false, clientIp = null, trustedProxies = null, kindOf = (method, path) => (path === '/offer' ? 'offer' : 'default'), log = null }) {
+  const rule = clientRule({ trustProxy, clientIp, trustedProxies });
   // every answer a page may read carries these, an error's included: one without them reaches a browser as a blocked request, not as the error it was
   const corsOf = (req) => {
     const origin = req.headers.origin;

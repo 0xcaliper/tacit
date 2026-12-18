@@ -6,12 +6,28 @@ import { closeSync, copyFileSync, existsSync, fsyncSync, mkdirSync, openSync, re
 import { join } from 'node:path';
 
 const read = (f) => JSON.parse(readFileSync(f, 'utf8'));
-function writeAtomic(f, text) {
-  const tmp = f + '.tmp';
+const hasLiveSec = (text) => /"sec"\s*:\s*"[^"]+"/.test(text);
+function fileHasLiveSec(p) {
+  try { return hasLiveSec(readFileSync(p, 'utf8')); } catch { return false; }
+}
+function wipeFile(p) {
+  try {
+    const len = readFileSync(p).length;
+    if (len > 0) {
+      const fd = openSync(p, 'r+');
+      try { writeSync(fd, Buffer.alloc(len, 0), 0, len, 0); fsyncSync(fd); } finally { closeSync(fd); }
+    }
+  } catch { /* missing or already gone */ }
+  try { unlinkSync(p); } catch { /* already gone */ }
+}
+function writeAtomic(f, text, { purgeBackup = false } = {}) {
+  const tmp = f + '.tmp', bak = f + '.bak';
+  const dropBak = purgeBackup || fileHasLiveSec(f) || fileHasLiveSec(bak);
   const fd = openSync(tmp, 'w');
   try { writeSync(fd, text); fsyncSync(fd); } finally { closeSync(fd); }
-  if (existsSync(f)) copyFileSync(f, f + '.bak');
+  if (!dropBak && existsSync(f)) copyFileSync(f, bak);
   renameSync(tmp, f);
+  if (dropBak) wipeFile(bak);
 }
 
 export function makeFileStore(dir, { strict = false } = {}) {
@@ -23,16 +39,29 @@ export function makeFileStore(dir, { strict = false } = {}) {
   };
   return {
     async get(id) {
-      const f = path(id);
-      // Never roll a spent quote or an inventory limit back to its backup.
-      if (strict) return existsSync(f) || existsSync(f + '.bak') ? read(f) : null;
-      for (const g of [f, f + '.bak']) {
-        try { return read(g); } catch (e) { if (e.code !== 'ENOENT' && !(e instanceof SyntaxError)) throw e; }
+      const f = path(id), bak = f + '.bak';
+      try {
+        return read(f);
+      } catch (e) {
+        if (e.code !== 'ENOENT' && !(e instanceof SyntaxError)) throw e;
+        try {
+          return read(bak);
+        } catch (be) {
+          if (be.code !== 'ENOENT' && !(be instanceof SyntaxError)) throw be;
+          if (strict && !(e.code === 'ENOENT' && be.code === 'ENOENT')) throw e.code === 'ENOENT' ? be : e;
+          return null;
+        }
       }
-      return null;
     },
-    async put(rec) { writeAtomic(path(rec.id), JSON.stringify(rec)); broken.delete(rec.id); },
-    async del(id) { const f = path(id); for (const g of [f, f + '.bak']) { try { unlinkSync(g); } catch { /* already gone */ } } broken.delete(id); },
+    async put(rec, opts) { writeAtomic(path(rec.id), JSON.stringify(rec), opts); broken.delete(rec.id); },
+    async del(id) {
+      const f = path(id);
+      for (const g of [f + '.bak', f]) {
+        if (fileHasLiveSec(g)) wipeFile(g);
+        else { try { unlinkSync(g); } catch { /* already gone */ } }
+      }
+      broken.delete(id);
+    },
     // every record that can be read, each from its backup if its file cannot be; one that cannot be read at all is
     // reported by problems() and left alone
     async list() {

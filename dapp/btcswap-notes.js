@@ -24,7 +24,7 @@ export function makeOwnNotes({ btc, tacit, asset, pages = 8, ttlMs = 60000, now 
     const anchorBytes = new Uint8Array([...hexToBytes(rev(first.txid)), first.vout & 0xff, (first.vout >>> 8) & 0xff, (first.vout >>> 16) & 0xff, (first.vout >>> 24) & 0xff]);
     const senderPubHex = tacit.firstInputSenderKey ? tacit.firstInputSenderKey(first) : first.witness && first.witness.length === 2 && first.witness[1].length === 66 ? first.witness[1] : null;
     const o = tacit.openTransferOutput({ priv: btc.wallet.priv, pub: btc.wallet.pub, senderPubHex, anchorBytes, vout, ct: dec.outputs[vout].encryptedAmount, commitment: note.commitment });
-    const n = o ? { txid: tx.txid, vout, value: tx.vout[vout].value, amount: o.amount, blinding: o.blinding, height: tx.status.block_height } : null;
+    const n = o ? { txid: tx.txid, vout, value: tx.vout[vout].value, amount: o.amount, blinding: o.blinding, height: tx.status.block_height, asset: strip(asset) } : null;
     opened.set(key, n);
     return n;
   }
@@ -49,21 +49,31 @@ export function makeOwnNotes({ btc, tacit, asset, pages = 8, ttlMs = 60000, now 
 // The reflection's live set (GET /reflection/live on the Tacit API), read at most once a minute: a confirmed output in a
 // block the reflection has passed is 'tracked' when live and 'untracked' when not; a later one is 'new'. burndep-ux
 // noteTracking's answer, without the page.
-export function makeReflectionTracking({ base, pool, fetchImpl = fetch, network = 'mainnet', ttlMs = 60000, now = () => Date.now() }) {
+export function makeReflectionTracking({ base, pool, asset = null, fetchImpl = fetch, network = 'mainnet', ttlMs = 60000, now = () => Date.now() }) {
+  const wantAsset = asset ? strip(asset) : null;
   let cache = null;
   async function live() {
     if (cache && now() - cache.at < ttlMs) return cache;
     const r = await fetchImpl(`${base.replace(/\/$/, '')}/reflection/live?network=${network}`, { signal: AbortSignal.timeout(30000) });
     if (!r.ok) throw new Error(`the reflection's live set: ${r.status}`);
     const j = await r.json();
-    cache = { at: now(), height: Number(j.height), set: new Set((j.liveTriples || []).map((t) => String(t[0]).toLowerCase())), bound: new Set((j.liveTriples || []).filter((t) => Number(t[4]) === 1).map((t) => String(t[0]).toLowerCase())) };
+    const triples = (j.liveTriples || []).filter((t) => !wantAsset || (t[2] != null && strip(t[2]) === wantAsset));
+    cache = {
+      at: now(),
+      height: Number(j.height),
+      set: new Set(triples.map((t) => String(t[0]).toLowerCase())),
+      bound: new Set(triples.filter((t) => Number(t[4]) === 1).map((t) => String(t[0]).toLowerCase())),
+      assets: new Map(triples.filter((t) => t[2] != null).map((t) => [String(t[0]).toLowerCase(), strip(t[2])])),
+    };
     return cache;
   }
   return async (notes) => {
     const s = await live(), out = new Map();
     for (const n of notes) {
       const k = String(pool.outpointKey('0x' + rev(n.txid), Number(n.vout))).toLowerCase(), h = Number(n.height);
-      out.set(`${n.txid}:${n.vout}`, s.set.has(k) ? (s.bound.has(k) ? 'bound' : 'tracked') : Number.isInteger(h) && h > 0 && h <= s.height ? 'untracked' : 'new');
+      const noteAsset = n.asset || n.assetIdHex ? strip(n.asset || n.assetIdHex) : wantAsset;
+      const inLive = s.set.has(k) && (!noteAsset || s.assets.get(k) === noteAsset);
+      out.set(`${n.txid}:${n.vout}`, inLive ? (s.bound.has(k) ? 'bound' : 'tracked') : Number.isInteger(h) && h > 0 && h <= s.height ? 'untracked' : 'new');
     }
     return out;
   };

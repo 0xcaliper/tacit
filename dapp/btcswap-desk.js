@@ -40,17 +40,17 @@ export function makeBtcSwapDesk(ctx) {
   const paused = () => !!(stuck && (stuck.cfg.paused || stuck.isPaused?.()));
   const halted = async () => paused() || !!(await stuck.intakeLedger.state()).pauseReason;
   const refuse = (code, status = 422, extra = {}) => ({ status, body: { ok: false, code, error: code.replaceAll('_', ' ').toLowerCase(), ...extra } });
-  const P = { ...S.DEFAULTS, maxSessions: 4, acceptWaitSecs: 6 * 3600, validSecs: 600, feeBps: 30, flatFee: 0n, minConfsFor: () => 1, ...ctx.policy };
+  const P = { ...S.DEFAULTS, maxSessions: 4, acceptWaitSecs: 6 * 3600, lockWaitSecs: ctx.policy?.lockWaitSecs ?? ctx.policy?.acceptWaitSecs ?? 6 * 3600, validSecs: 600, feeBps: 30, flatFee: 0n, minConfsFor: () => 1, ...ctx.policy };
   const log = ctx.log || (() => {}), alert = ctx.alert || (() => {});
   const deskPub = hx(btc.wallet.pub);
   const sid = (rec) => hexToBytes(rec.id);
   const mine = (rec) => S.deskSwapSecrets({ seed, swapId: sid(rec) });
   const jointOf = (rec) => S.jointLock({ prims: btc.prims, holderPub: rec.offer.holderPub, deskPub: mine(rec).pub, deskXonly: btc.wallet.xonly, csvBlocks: rec.csvDesk });
   const holderLockOf = (rec) => S.holderLock({ prims: btc.prims, deskPub, T: secp.ProjectivePoint.fromHex(strip(rec.offer.T)), holderXonly: hexToBytes(strip(rec.offer.holderPub)).slice(1), csvBlocks: rec.offer.lock.csvBlocks });
-  const save = async (rec, patch) => {
+  const save = async (rec, patch, opts) => {
     const entered = patch.phase && patch.phase !== rec.phase ? { phaseAt: ctx.now() } : {};
     Object.assign(rec, patch, entered, { updated: ctx.now() });
-    await store.put(rec);
+    await store.put(rec, opts);
     if (stuck && rec.stuck && TERMINAL.has(rec.phase)) await settle(rec);
     return rec;
   };
@@ -105,7 +105,8 @@ export function makeBtcSwapDesk(ctx) {
   async function intakeState(allowNullTracked = false) {
     const state = await stuck.intakeLedger.state();
     state.recycle = await stuck.recycler?.stats();
-    state.stuckInventory -= BigInt(state.recycle?.totalRecycled ?? 0);
+    const recycledIntake = BigInt(state.recycle?.totalRecycled ?? 0) - BigInt(state.recycle?.refundRecycled ?? 0);
+    state.stuckInventory -= recycledIntake;
     if (state.stuckInventory < 0n) throw new Error('Reconcile stuck inventory');
     // lockable() already excludes selected inputs. Reserve payouts awaiting selection on either route.
     state.reservedOut = (await store.list()).reduce((sum, r) =>
@@ -215,6 +216,21 @@ export function makeBtcSwapDesk(ctx) {
     return save(rec, { phase: 'lost', claimedBy: spender });
   }
 
+  async function holderLockHeightOf(rec) {
+    if (Number.isInteger(rec.holderLockHeight) && rec.holderLockHeight > 0) return rec.holderLockHeight;
+    const hst = await btc.status(rec.offer.lock.txid);
+    return hst && hst.confirmations > 0 && Number.isInteger(hst.height) && hst.height > 0 ? hst.height : null;
+  }
+  async function holderMarginOk(rec, tip, deskLockHeight) {
+    const l = rec.offer.lock;
+    if (await btc.outspend(l.txid, l.vout)) return false;
+    const h = await holderLockHeightOf(rec);
+    if (!h) return false;
+    const holderRefundAt = h + l.csvBlocks - 1;
+    const deskRefundAt = deskLockHeight + rec.csvDesk - 1;
+    return holderRefundAt >= deskRefundAt + P.takeMarginBlocks && holderRefundAt >= tip + P.takeMarginBlocks;
+  }
+
   async function advance(rec) {
     const l = rec.offer.lock;
     switch (rec.phase) {
@@ -242,15 +258,33 @@ export function makeBtcSwapDesk(ctx) {
             return ctx.now() - rec.created > P.acceptWaitSecs ? save(rec, { phase: 'aborted', why: 'the desk could not lock in time' }) : rec;
           }
         }
-        return save(rec, { phase: 'locking', lock: rec.lockPair });
+        return save(rec, { phase: 'locking', lock: rec.lockPair, holderLockHeight: st.height });
       }
       case 'locking': {
         await btc.broadcast({ ...rec.lock, revealTxid: rec.lock.txid });
         return save(rec, { phase: 'locked' });
       }
       case 'locked': {
-        const st = await btc.status(rec.lock.txid);
-        if (!st.confirmations) { await btc.broadcast({ ...rec.lock, revealTxid: rec.lock.txid }); return rec; }
+        const st = await btc.status(rec.lock.txid), tip = await btc.tip();
+        if (!st.confirmations) {
+          const waited = ctx.now() - (rec.phaseAt ?? rec.updated ?? rec.created);
+          const marginOk = await holderMarginOk(rec, tip, tip + 1);
+          if (waited <= P.lockWaitSecs && marginOk) {
+            await btc.broadcast({ ...rec.lock, revealTxid: rec.lock.txid });
+            return rec;
+          }
+          const inMempool = await btc.fetchTx(rec.lock.txid);
+          if (!inMempool) return save(rec, { phase: 'aborted', why: 'the desk\'s lock did not confirm in time' });
+          if (!rec.lockStalled) {
+            alert({ level: 'warn', msg: 'the desk\'s lock did not confirm within the safety window; stopped rebroadcasting', id: rec.id, txid: rec.lock.txid });
+            return save(rec, { lockStalled: true, why: 'the desk\'s lock did not confirm in time' });
+          }
+          return rec;
+        }
+        if (!(await holderMarginOk(rec, tip, st.height))) {
+          alert({ level: 'warn', msg: 'the desk\'s lock confirmed too late for the holder\'s CSV safety margin; will refund without signing', id: rec.id, lockHeight: st.height });
+          return save(rec, { phase: 'offered', lockHeight: st.height, deskOffer: null, why: 'the desk\'s lock confirmed too late for the holder\'s CSV margin' });
+        }
         const deskOffer = S.makeDeskOffer({ swapId: sid(rec), asset: P.asset, amount: BigInt(rec.offer.out), rLock: mine(rec).rLock, txid: rec.lock.txid, vout: rec.lock.vout, csvBlocks: rec.csvDesk, deskXonly: btc.wallet.xonly, musigPub: mine(rec).pub });
         return save(rec, { phase: 'offered', lockHeight: st.height, deskOffer });
       }
@@ -307,7 +341,13 @@ export function makeBtcSwapDesk(ctx) {
   }
 
   // ── the claim's signature, two rounds ──
-  const signable = async (rec) => rec.phase === 'offered' && (await btc.tip()) < rec.lockHeight + rec.csvDesk - 1 - P.signStopBlocks && !(await btc.outspend(rec.lock.txid, rec.lock.vout));
+  const signable = async (rec) => {
+    if (rec.phase !== 'offered' || !Number.isInteger(rec.lockHeight)) return false;
+    const tip = await btc.tip();
+    if (tip >= rec.lockHeight + rec.csvDesk - 1 - P.signStopBlocks) return false;
+    if (await btc.outspend(rec.lock.txid, rec.lock.vout)) return false;
+    return holderMarginOk(rec, tip, rec.lockHeight);
+  };
   const authed = (rec, path, body) => S.checkRequest({ holderPub: rec.offer.holderPub, id: rec.id, path, body: Object.fromEntries(Object.entries(body).filter(([k]) => k !== 'auth')), auth: body.auth });
 
   function nonce(id, body) {
@@ -344,7 +384,7 @@ export function makeBtcSwapDesk(ctx) {
       const sPre = M.partialAgg({ psigs: [hexToBytes(strip(body.psig)), mineP], sess });
       if (!M.preVerify({ sPre, sess })) return { status: 500, body: { error: 'the pre-signature does not verify' } };
       Object.assign(s, { sec: null, holderPsig: strip(body.psig), deskPsig: hx(mineP), sPre: sPre.toString(16).padStart(64, '0'), pubnonces: [s.holderNonce, s.deskNonce] });
-      await save(rec, { sessions: rec.sessions });
+      await save(rec, { sessions: rec.sessions }, { purgeBackup: true });
       return { status: 200, body: { psig: hx(mineP) } };
     });
   }

@@ -7193,7 +7193,7 @@ async function openAddresses() {
     await sleep(100);
   }
 }
-const bswMod = lazy(() => import('/btcswap-page.js?cb=9e876c0c'));
+const bswMod = lazy(() => import('/btcswap-page.js?cb=e91cbd6d'));
 const BSW = { pub: null, s: null, say: null, recs: [] };
 const bswHas = (pub) => { try { return Object.keys(localStorage).some((k) => k.startsWith(`tacit-btcswap-v1:mainnet:${pub}:`)); } catch { return false; } };
 async function bswOpen(override) {

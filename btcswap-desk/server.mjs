@@ -15,7 +15,7 @@ import { resolve } from 'node:path';
 
 import { makeLineageCache, makeStuckIntake, parseOutpoint } from './lib/stuck-intake.mjs';
 import { makeQuoteLedger, makeIntakeLedger, validateStuckConfig } from './lib/stuck-pricing.mjs';
-import { buildRecycleTransfer, makeStuckRecycler, validateRecycleConfig } from './lib/stuck-recycler.mjs';
+import { buildRecycleTransfer, makeStuckRecycler, recyclableNotes, validateRecycleConfig } from './lib/stuck-recycler.mjs';
 import { reverseKeyOf, makeReverseInventory } from '../fastbridge-lp/lib/reverse.mjs';
 
 const DRY = process.argv.includes('--dry-run');
@@ -67,7 +67,7 @@ const policy = {
 };
 const alert = (o) => { log(o); if (process.env.BTCSWAP_DESK_ALERT_WEBHOOK) fetch(process.env.BTCSWAP_DESK_ALERT_WEBHOOK, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(o) }).catch(() => {}); };
 const now = () => Math.floor(Date.now() / 1000), inventory = makeOwnNotes({ btc, tacit, asset: C.asset });
-const tracking = makeReflectionTracking({ base: C.apiBase || 'https://tacit-api.onrender.com', pool: ux.pool, network });
+const tracking = makeReflectionTracking({ base: C.apiBase || 'https://tacit-api.onrender.com', pool: ux.pool, asset: C.asset, network });
 const ledgerStore = (name) => DRY ? makeMemoryStore() : makeFileStore(resolve(data, name), { strict: !!C.stuck });
 const swaps = ledgerStore('swaps');
 function stuckDesk() {
@@ -106,20 +106,24 @@ function stuckDesk() {
   setup.recycler = makeStuckRecycler({
     cfg: rc, store: ledgerStore('recycle'), now, intake, tracking, log, alert, isPaused: halted,
     inventory: { forget: inventory.forget, async notes() {
-      const takes = new Set((await swaps.list()).filter((r) => r.stuck && r.settled && r.phase === 'done').map((r) => r.take.txid));
-      return (await inventory.notes()).filter((n) => n.vout === 0 && takes.has(n.txid));
+      return recyclableNotes(await swaps.list(), await inventory.notes());
     }, async confirmed(id, txid) {
       const { txid: prev, vout } = parseOutpoint(id);
       return await btc.outspend(prev, vout) === txid && (await btc.status(txid)).confirmations > 0;
     } },
     reverseInventory: makeReverseInventory({ tacit, asset: C.asset.replace(/^0x/, '') }),
     estimateFeeSats: async () => Math.ceil(750 * await btc.feeRate()),
-    async sendToReverse(note, stage) {
+    async preflight(note) {
       const reserved = new Set((await inventory.notes()).map((n) => n.txid + ':' + n.vout));
       const satsUtxos = (await btc.satsUtxos()).filter((u) => !reserved.has(u.txid + ':' + u.vout));
       const pair = buildRecycleTransfer({ btc, tacit, asset: C.asset, note, recipientPub: reverse.wallet.pub,
         feeRate: await btc.feeRate(), satsUtxos, maxMinerFeeSats: rc.maxMinerFeeSats });
-      if (await btc.outspend(note.txid, note.vout) || await btc.crossLaneBlocked({ vin: [{}, note] }) || await halted()) throw new Error('Recycle preflight failed');
+      if (await btc.outspend(note.txid, note.vout) || await btc.crossLaneBlocked({ vin: [{}, note] }) || await halted()) {
+        throw Object.assign(new Error('Recycle preflight failed'), { preflight: true, code: 'RECYCLE_PREFLIGHT' });
+      }
+      return pair;
+    },
+    async sendToReverse(note, stage, pair) {
       await stage(pair); await btc.broadcast(pair); return pair.revealTxid;
     },
   });
@@ -140,7 +144,7 @@ if (!DRY) setInterval(async () => {
   finally { busy = false; }
 }, (C.tickSecs ?? 15) * 1000);
 const server = makeHttpServer({
-  handle: desk.handle, origins: C.origins || [], trustProxy: !!C.trustProxy, limits: stuck?.cfg.rateLimits,
+  handle: desk.handle, origins: C.origins || [], trustProxy: !!C.trustProxy, clientIp: C.clientIp || null, trustedProxies: C.trustedProxies ?? null, limits: stuck?.cfg.rateLimits,
   kindOf: (m, p) => stuck && p === '/stuck/quote' ? 'stuckQuote' : (stuck && p === '/stuck/accept') || p === '/offer' || /\/(nonce|sign)$/.test(p) ? 'offer' : 'default',
 });
 server.listen(C.port ?? 8788, C.host ?? '127.0.0.1', () => log({ level: 'info', msg: 'listening', port: C.port ?? 8788 }));

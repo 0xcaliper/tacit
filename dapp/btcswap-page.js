@@ -13,7 +13,7 @@ import { makeEsploraBtcChain } from '/fastbridge-btc.js?cb=48dbdc90';
 import { makeLocalStore } from '/fastbridge-client.js?cb=50dcff07';
 import { esploraBtcRoute } from '/esplora-route.js';
 import { makeBtcSwapHolder, holderDone } from '/btcswap-holder.js?cb=691b3282';
-import { deskClient } from '/btcswap-desk.js?cb=1225511d';
+import { deskClient } from '/btcswap-desk.js?cb=afe3effb';
 import { secp, sha256, keccak_256, hmac, hexToBytes } from '/vendor/tacit-deps.min.js';
 
 // The desk's URL. None is running yet, so the page offers no swap and asks nothing until this is set.
