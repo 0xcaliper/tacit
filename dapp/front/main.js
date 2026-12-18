@@ -1878,7 +1878,7 @@ const render = {}, load = {};
 const tacCtx = () => ({ $, $$, xbCompact, ADDR, chainRecvRows, chainRecvCsv, BR, BRM, BR_SEEN, BR_TO_ON, BSW, BTC, BTC_TOKENS, CETH_POOL_ASSET_ID, CHAIN_HOP_WAIT, CHAIN_SWEEP, CSEND, E10, FLASH, HELD, HX, HXWB, MEMPOOL, NOTIFY_KEY, P, PERMIT_WAIT, S, TACB, TACSEND, TAC_BOOK, TAC_BTC_ID, TAC_POOL_ASSET_ID, TK, TPG_FLOOR, TPG_KNOWN, TPG_KNOWN_AT, TPX, XA, acctUsed, actBtc, addressId, ago, assetSendForm, brAct, brBridgeNow, brCheckText, brDiscover, brFail, brFirst, brId, brList, brLineWaiting, brHolds, brLongReason, brMarked, brPaid, brPlanSet, brPlans, brPrepSet, brPrepState, brPrepTick, brPreps, brRecords, brRow, brSplitDone, brSplitFee, brSplitLooking, brTagged, brTk, brTransfers, brTry, brUx, brWhy, bridgeRunAll, bridgeRunMerge, bswHas, bswMod, bswOpen, bswTick, bulkFee, busy, byValue, bytesToHex, calmMotion, chainAhead, chainCap, chainCapLine, chainClient, chainHeld, chainHopRun, chainInRun, chainMark, chainMods, chainNotTo, chainOn, chainOutRun, chainOverCap, chainPayRun, chainQuote, chainRecipient, chainSaid, chainScan, chainSentLine, chainSettle, chainShieldAhead, chainShieldRun, chainSweepFee, chainWarm, chainWayOf, chainWrapWarm, clearField, connect, copy, countAll, dashSoon, decodeTacitAddress, depositCallout, devBal, devOn, errText, ethCall, evm, fastRoute, fmt, freeNotes, gasNow, getDeviceMods, getUx, hexToBytes, html, hxChainEth, hxDevAny, hxLive, hxPreset, hxUsd, hxWalletBal, hxWalletBals, hxWays, keep, keyRow, load, loadBridge, loadBtc, loadHeld, loadTacHoldings, loadTacPrice, loadTacit, mergeSend, mount, multicall, nameAddrM, needKey, onEdit, openAddresses, openSheet, opsCompared, ownNow, parseUnits, payer, payingAccount, plain, planAll, planMerge, planPick, privateOf, qrModule, quoteErr, readPublicTac, render, rerender, resolveTo, resolveToM, satsFmt, say, sayErr, scanPrivate, segSub, setNotify, setPayer, heldParts, shLookingNote, short, shown, shownAs, sig, sleep, spendable, startNote, stepLi, store, strip, syncLink, tacPageOpen, tacPublicNow, tacWrapNow, tacitIsMine, tacitLanes, takeDraft, tcardQuoteSoon, toSelf, toast, tokOutNow, tokenSync, tokenWallet, tpgAct, tpgBusy, tpgPrice, viewAddr, vouchers, walletPriv, warn, wireFinish, wireSub, withKey, xoOn, xoOut, xoShown, your, txLink, chainShieldCost, chainCostPct, chainCostWorth, chainCostBlockLine, get CH() { return CH; }, get T() { return T; }, get TACP() { return TACP; }, get TCARD() { return TCARD; }, get TCO() { return TCO; }, get TPOOL() { return TPOOL; }, get TREQ() { return TREQ; }, get brLooking() { return brLooking; } });
 // front-tac:end
 let TAC_CODE = null;
-const tacReady = lazy(() => import('/front/tac.js?cb=ae1c9953').then((m) => { TAC_CODE ||= m.default(tacCtx()); }));
+const tacReady = lazy(() => import('/front/tac.js?cb=fa2cd844').then((m) => { TAC_CODE ||= m.default(tacCtx()); }));
 const withTac = (f) => (TAC_CODE ? f() : tacReady().then(f, () => {}));
 for (const k of ["tac"]) render[k] = () => { if (!TAC_CODE) withTac(() => rerender(k)); };
 for (const k of ["tac"]) load[k] = () => tacReady().then(() => load[k]());
@@ -7193,16 +7193,19 @@ async function openAddresses() {
     await sleep(100);
   }
 }
-const bswMod =lazy(() => import('/btcswap-page.js?cb=d15f9549'));
+const bswMod = lazy(() => import('/btcswap-page.js?cb=9e876c0c'));
 const BSW = { pub: null, s: null, say: null, recs: [] };
 const bswHas = (pub) => { try { return Object.keys(localStorage).some((k) => k.startsWith(`tacit-btcswap-v1:mainnet:${pub}:`)); } catch { return false; } };
-async function bswOpen() {
+async function bswOpen(override) {
   const pub = S.key?.pubHex;
   if (!pub) return null;
-  if (BSW.pub !== pub) {
-    const [m, t, ux] = await Promise.all([bswMod(), loadTacit(), getUx()]);
-    Object.assign(BSW, { pub, s: m.openBtcSwap({ T: t, withKey, ux, priv: walletPriv(), pubHex: pub }), say: m.sayBtcSwap });
-    BSW.recs = await BSW.s.records();
+  const m = await bswMod(), desk = m.resolveDeskUrl({ override, search: location.search, storage: localStorage });
+  if (BSW.pub !== pub || BSW.s?.deskUrl !== desk) {
+    const ux = await getUx();
+    const s = await withKey((T) => m.openBtcSwap({ T, withKey: (fn) => withKey(fn, pub), ux, priv: walletPriv(), pubHex: pub, desk, asset: TAC_BTC_ID, active: () => S.key?.pubHex === pub }), pub);
+    const recs = await s.records();
+    if (pub !== S.key?.pubHex) throw new Error('Wallet changed.');
+    Object.assign(BSW, { pub, s, say: m.sayBtcSwap, recs });
   }
   return BSW.s;
 }
@@ -7212,7 +7215,13 @@ async function bswTick(first = false) {
   if (!pub || !bswHas(pub) || (!first && Date.now() - bswAt < 55e3)) return;
   bswAt = Date.now();
   const s = await bswOpen(), was = BSW.recs.map((r) => r.phase).join();
-  await s.run();
+  await s.run((n) => {
+    if (S.key?.pubHex !== pub) return false;
+    const queued = () => brPreps(pub).some((p) => brId(p) === brId(n)) || brList(pub).some((b) => b.id === brId(n));
+    if (!queued()) brPrepSet(pub, [...brPreps(pub), { ...n, at: Date.now(), plan: { auto: { maxFee: 6000 } } }]);
+    return queued();
+  });
+  if (S.key?.pubHex !== pub || BSW.pub !== pub) return;
   BSW.recs = await s.records();
   if (BSW.recs.map((r) => r.phase).join() !== was) rerender('tac');
 }
@@ -7263,7 +7272,7 @@ const FAST_OFF = 'tacit-fast-route-off-v1';
 try { const q = new URLSearchParams(location.search).get('fast'); if (q === '0') store.set(FAST_OFF, 1); else if (q === '1') store.set(FAST_OFF, null); } catch {}
 const fastOn = () => !store.get(FAST_OFF);
 const FASTR = { route: null, pub: null, fr: null, frP: null, offers: new Map(), slow: null, stop: null, recs: [], open: new Set() };
-const fastMods = lazy(() => Promise.all([import('/fast/route.js?cb=7da579ca'), import('/fast/wire.js?cb=d0d850fd'), fetch('/fast/lp.json', { cache: 'no-cache' }).then((r) => r.json()).catch(() => ({}))]));
+const fastMods = lazy(() => Promise.all([import('/fast/route.js?cb=7da579ca'), import('/fast/wire.js?cb=e4086a9b'), fetch('/fast/lp.json', { cache: 'no-cache' }).then((r) => r.json()).catch(() => ({}))]));
 const TF = { pub: null, sP: null, at: 0, p: null, offer: null, recs: [], stop: null, starting: false, sure: 0, pin: null, say: '', open: new Set() };
 const TF_KEPT = (pub) => `tacit-fastbridge-teth-v1:mainnet:${pub}:`;
 function tfForget() { TF.stop?.(); Object.assign(TF, { pub: null, sP: null, at: 0, p: null, offer: null, recs: [], stop: null, starting: false, sure: 0, pin: null, say: '' }); TF.open.clear(); }
@@ -7278,7 +7287,9 @@ function fastRoute() {
     if (S.key?.pubHex !== pub) return null;
     let sess = null;
     const open = () => (sess ||= withKey(async (T) => wire.openFast({ T, withKey: (fn) => withKey(fn, pub), ux: await getUx(), priv: walletPriv(), pubHex: pub, wallet: () => S.provider || null }), pub).catch((e) => { sess = null; throw e; }));
-    return (FASTR.fr = route.makeFastRoute({ discover: () => wire.discoverProviders(lists), open, ownId: () => S.key?.pubHex || null }));
+    const fr = route.makeFastRoute({ discover: () => wire.discoverProviders(lists), open, ownId: () => S.key?.pubHex || null });
+    fr.exitSession = async () => fastOn() ? { ...await open(), providers: async () => (await fr.providers()).filter((p) => p.id !== pub) } : null;
+    return (FASTR.fr = fr);
   })().catch((e) => { FASTR.frP = null; throw e; }));
 }
 function hxFastOffer(n, fresh = false) {
@@ -7395,7 +7406,7 @@ async function brAutoBridge(pub, p) {
   const hold = (why) => { p.autoHold = why; return false; };
   try {
     await loadBridge(true);
-    const n = (BR.notes || []).filter((x) => x.txid === p.txid).sort((a, b) => (String(b.amount) === p.amount) - (String(a.amount) === p.amount))[0];
+    const n = (BR.notes || []).filter((x) => x.txid === p.txid && (p.vout == null || (x.vout === p.vout && String(x.amount) === p.amount))).sort((a, b) => (String(b.amount) === p.amount) - (String(a.amount) === p.amount))[0];
     if (!n) return hold('gone');
     if (!n.eligible) return /already bridging/.test(n.reason || '') ? false : hold('check');
     const ux = await brUx(), pf = await ux.preflight({ note: n, walletPub: hexToBytes(pub) });
@@ -7403,7 +7414,7 @@ async function brAutoBridge(pub, p) {
     if (pf.path !== 'reflected') return hold('untracked');
     const coins = await withKey(async (t) => t.pickSafeCommitSats(await t.getUtxos(t.wallet.address())), pub).catch(() => null);
     const cost = ux.bridgeCost({ path: 'reflected', feeRate: pf.burnFeeRate, coins: coins || [], noteSats: n.sats });
-    if (coins && !cost.ok) return hold('sats');
+    if (p.vout != null && (!coins || !Number.isFinite(cost.fee)) || coins && !cost.ok) return hold('sats');
     if (cost.fee > Number(p.plan.auto.maxFee || 0)) return hold('fee');
     const rec = await brBegin(pub, { note: n, pf, cost });
     if (p.plan.publicTo) brPlanSet(pub, rec.id, { at: Date.now(), publicTo: p.plan.publicTo, ...(p.plan.publicMinFee != null ? { publicMinFee: p.plan.publicMinFee } : {}) });
@@ -15451,7 +15462,7 @@ function swcBar(k) {
   const s = SWC_SECS[k];
   if (s) proveBar(q, typeof s === 'function' ? s() : s);
 }
-const swcLoad = () => (SWC.p ||= import('/swap/card.js?cb=8532f16d').catch((e) => { SWC.p = null; throw e; }));
+const swcLoad = () => (SWC.p ||= import('/swap/card.js?cb=6a76fb5e').catch((e) => { SWC.p = null; throw e; }));
 const hxActionWarm = () => { swcLoad().catch(() => {}); hxWarm(); hxWarmWrap(); };
 const LBT = { p: null, at: 0 };
 const lbToday = () => {

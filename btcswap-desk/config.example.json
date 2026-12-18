@@ -16,6 +16,17 @@
     "flatFee": "100000000",
     "validSecs": 600
   },
+  "stuck": {
+    "paused": true, "autoPauseOnRefund": true, "recycle": { "mode": "off" },
+    "maxNodesFetched": 512,
+    "c0Outpoints": ["e2d10be19c2b73b86e14be99dc237a3d999ba3dfbe6f3e3714590acee2ca481e:0"],
+    "minAmount": "200000000", "maxAmount": "10000000000", "flatFee": "100000000",
+    "minDiscountBps": 300, "maxDiscountBps": 2000,
+    "baseBps": { "long_history": 300, "pool_exit": 500, "other_unprovable": 700 },
+    "steps": [[2500, 0], [5000, 150], [7500, 350], [9000, 700], [10000, 1200]],
+    "dailyIntakeCap": "25000000000", "totalStuckCap": "100000000000",
+    "maxSingleNoteCapacityBps": 2000, "reserveTrackedBps": 1000
+  },
   "policy": {
     "csvHolder": 288,
     "csvDesk": 144,

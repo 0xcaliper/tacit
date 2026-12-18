@@ -51,7 +51,7 @@ export function makeBtcSwapHolder(ctx) {
   };
 
   // Builds the lock and stores it; sends nothing. `quote` is the desk's: { id, deskPub, out }.
-  async function start({ asset, amount, notes, quote }) {
+  async function start({ asset, amount, notes, quote, autoBurn }) {
     if (!notes.length) throw new Error('btcswap: no note to lock');
     const swapId = X.swapIdOf(notes[0].txid, notes[0].vout), id = hx(swapId);
     if (await store.get(id)) throw new Error('btcswap: this note is already part of a swap');
@@ -59,9 +59,13 @@ export function makeBtcSwapHolder(ctx) {
     const csvBlocks = P.csvBlocks ?? P.csvHolder;
     const lock = S.holderLock({ prims: btc.prims, deskPub: quote.deskPub, T: sec.T, holderXonly: btc.wallet.xonly, csvBlocks });
     const hint = X.lockHintScript({ seed, swapId, claimerPub: hexToBytes(strip(quote.deskPub)), csvBlocks, value: amount });
-    const pair = btc.tx.lockTransfer({ asset, notes, lock, lockAmount: amount, rLock: sec.rLock, hint, satsUtxos: await btc.satsUtxos(), feeRate: await btc.feeRate() });
+    const satsUtxos = await btc.satsUtxos(), feeRate = await btc.feeRate();
+    if (quote.stuck && (ctx.now() >= quote.expiresAt || ctx.canLock && !ctx.canLock(notes[0]))) throw new Error('Wallet or quote changed. No lock sent.');
+    const pair = btc.tx.lockTransfer({ asset, notes, lock, lockAmount: amount, rLock: sec.rLock, hint, satsUtxos, feeRate });
     const rec = {
       v: 1, role: 'holder', id, phase: 'built', created: ctx.now(), updated: ctx.now(), quoteId: quote.id,
+      ...(ctx.deskUrl && { deskUrl: ctx.deskUrl }),
+      ...(quote.stuck === true && quote.nonce && desk.stuckAccept && { stuckNonce: quote.nonce, expiresAt: quote.expiresAt, autoBurn: autoBurn === true }),
       asset: hx(asset), amount: String(amount), out: String(quote.out), deskPub: strip(quote.deskPub), csvBlocks,
       lock: { txid: pair.revealTxid, vout: 0, value: pair.revealTx.outputs[0].value, commitTxid: pair.commitTxid, commitHex: pair.commitHex, revealHex: pair.revealHex },
       noteInputs: notes.map((n) => ({ txid: n.txid, vout: n.vout })),
@@ -134,21 +138,38 @@ export function makeBtcSwapHolder(ctx) {
     }
     switch (rec.phase) {
       case 'built': {
+        if (rec.stuckNonce && !rec.attempted) {
+          if (ctx.now() >= rec.expiresAt || ctx.canLock && !ctx.canLock(rec.noteInputs[0])) {
+            await store.del(rec.id);
+            return { ...rec, phase: 'cancelled' };
+          }
+          // A lost broadcast response must still allow recovery of the exact same pair.
+          await save(rec, { attempted: true });
+        }
         await btc.broadcast({ ...rec.lock, revealTxid: rec.lock.txid });
         return save(rec, { phase: 'broadcast', broadcastAt: ctx.now() });
       }
       case 'broadcast': {
         const st = await btc.status(rec.lock.txid);
-        if (!st.confirmations) return rec;
-        if (!rec.confirmedAt) await save(rec, { confirmedAt: ctx.now(), lockHeight: st.height });
+        // Submit short-lived terms as soon as the lock is visible. The desk waits for confirmation before locking.
+        if (!st.confirmations && !rec.stuckNonce) return rec;
+        if (st.confirmations && !rec.confirmedAt) await save(rec, { confirmedAt: ctx.now(), lockHeight: st.height });
         const sec = secrets(rec);
         const offer = S.makeHolderOffer({
           swapId: hexToBytes(rec.id), asset: rec.asset, value: BigInt(rec.amount), rLock: sec.rLock, txid: rec.lock.txid, vout: rec.lock.vout,
           csvBlocks: rec.csvBlocks, holderPub: btc.wallet.pub, T: sec.T, deskPub: rec.deskPub, out: BigInt(rec.out),
         });
         let answer;
-        try { answer = await desk.offer({ quoteId: rec.quoteId, offer }); } catch (e) {
-          if (ctx.now() - rec.confirmedAt > P.offerWaitSecs) return save(rec, { phase: 'refund-wait', why: 'the desk could not be reached' });
+        try {
+          answer = rec.stuckNonce ? await desk.stuckAccept({ quoteId: rec.quoteId, nonce: rec.stuckNonce, offer })
+            : await desk.offer({ quoteId: rec.quoteId, offer });
+          if (rec.stuckNonce && (!answer?.ok || answer.swapId !== rec.id)) throw new Error('no matching acceptance');
+        } catch (e) {
+          if (rec.stuckNonce && (e.code === 'QUOTE_ALREADY_USED' || ctx.now() > rec.expiresAt)) {
+            if (await desk.status(rec.id)) return save(rec, { phase: 'offered', offeredAt: ctx.now() });
+            return save(rec, { phase: 'refund-wait', why: 'the quote expired or was already used' });
+          }
+          if (ctx.now() - (rec.confirmedAt || rec.broadcastAt) > P.offerWaitSecs) return save(rec, { phase: 'refund-wait', why: 'the desk could not be reached' });
           throw e;
         }
         if (answer && answer.ok === false) {

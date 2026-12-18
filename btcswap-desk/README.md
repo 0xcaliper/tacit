@@ -39,3 +39,22 @@ TAC on hand. Keep `dataDir` on a persistent disk: each swap record is its safety
 
 A holder who stops after the desk locks costs the desk its lock until `csvDesk` runs; the refund is a script-path spend, so that TAC
 comes back untracked. Such TAC is still TAC on Bitcoin (it sells into the shielded pool as well as any).
+
+## Stuck intake (optional)
+
+Omit `stuck` for v1. The example starts paused. Check the asset and etch outpoint, fund tracked notes and fees, then run `--dry-run`. Set `paused` false and restart to open. In the Bridge tab, enter the desk URL or use `?desk=` with its HTTPS base.
+
+- `POST /stuck/quote {outpoint, amount}` checks one confirmed note. Omit the base-unit amount to inspect only. A pool exit or more than 255 transfers blocks a regular swap. Unknown history fails closed on both routes.
+- `POST /stuck/accept {quoteId, nonce, offer}` binds the quote to the lock input for 120 seconds. Retry the identical request. Keep the wallet online through settlement or refund.
+- `GET /stuck/stats` shows aggregate balances, reservations, fills and limits. The [model](../docs/stuck-desk-model.md) prices inventory after the fill. Pending swaps count across UTC midnight.
+
+Run `touch btcswap-desk/data/paused` (adjust for `dataDir`) to stop new business while existing swaps drain. Remove it to resume. Config and `BTCSWAP_DESK_PAUSED=1` take effect at startup. A refund or loss trips `autoPauseOnRefund` by default.
+
+Keep one writer per data directory. Before reopening after a trip or crash, stop the writer, back up the directory and reconcile swaps, used quotes, pending reservations and tracked balances against the chain. Clear `pauseReason` in `stuck-intake/intake.json` to `null` only after reconciliation. Never roll back signing or nonce state. Only `lineage-cache.json` is disposable.
+
+## Reverse recycling
+
+1. Follow the [LP setup](../fastbridge-lp/README.md) with separate storage, `reverse.enabled` and `reverse.only` true. Verify zero forward availability and check `/reverse/info`. Fund reverse miner fees and gas. Keep keys private.
+2. With the same dedicated root for `FB_LP_KEY` and `BTCSWAP_DESK_KEY`, verify the derived destination with `node tools/fastbridge-lp-reverse-status.mjs`. For a separate wallet, set `stuck.recycle.reverseAddress` and supply its matching child key via `BTCSWAP_REVERSE_KEY`.
+3. Start with `mode: "off"`. Restart in `"dry"` to log plans alongside real swaps. The server's `--dry-run` skips recycling. Check one settled fill before enabling `"on"`. Defaults allow one untracked stuck note of 5–100 TAC every 900 seconds, 250 per UTC day, 500 at the destination and 25,000 sats per pair.
+4. An uncertain send blocks the next one. Pause and compare the input spender and saved pair in `recycle/recycle.json` with the chain. Never resend blindly. Confirmed transfers reduce desk inventory automatically. The separate LP keeps running.

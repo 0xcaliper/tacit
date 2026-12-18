@@ -36,7 +36,10 @@ const TERMINAL = new Set(['done', 'refunded', 'aborted', 'lost']);
 const OPEN = new Set(['locking', 'locked', 'offered', 'refunding']);
 
 export function makeBtcSwapDesk(ctx) {
-  const { seed, store, quotes, btc, inventory } = ctx;
+  const { seed, store, quotes, btc, inventory, stuck } = ctx;
+  const paused = () => !!(stuck && (stuck.cfg.paused || stuck.isPaused?.()));
+  const halted = async () => paused() || !!(await stuck.intakeLedger.state()).pauseReason;
+  const refuse = (code, status = 422, extra = {}) => ({ status, body: { ok: false, code, error: code.replaceAll('_', ' ').toLowerCase(), ...extra } });
   const P = { ...S.DEFAULTS, maxSessions: 4, acceptWaitSecs: 6 * 3600, validSecs: 600, feeBps: 30, flatFee: 0n, minConfsFor: () => 1, ...ctx.policy };
   const log = ctx.log || (() => {}), alert = ctx.alert || (() => {});
   const deskPub = hx(btc.wallet.pub);
@@ -48,6 +51,7 @@ export function makeBtcSwapDesk(ctx) {
     const entered = patch.phase && patch.phase !== rec.phase ? { phaseAt: ctx.now() } : {};
     Object.assign(rec, patch, entered, { updated: ctx.now() });
     await store.put(rec);
+    if (stuck && rec.stuck && TERMINAL.has(rec.phase)) await settle(rec);
     return rec;
   };
   const queues = new Map();
@@ -58,8 +62,13 @@ export function makeBtcSwapDesk(ctx) {
     return run;
   };
   // the desk's notes are chosen one lock at a time
-  let picking = Promise.resolve();
-  const exclusive = (fn) => { const run = picking.catch(() => {}).then(fn); picking = run; return run; };
+  const exclusive = (fn) => serial('inventory', fn);
+  // The spent quote carries the swap until both ledgers have it. Never roll a resumed swap back.
+  const replay = () => stuck.quoteLedger.replay(async (rec, q) => {
+    if (await store.get(rec.id)) return;
+    await stuck.intakeLedger.reserve(rec.id, q);
+    await store.put(rec);
+  });
 
   const feeOf = (amount) => (BigInt(amount) * BigInt(P.feeBps)) / 10000n + BigInt(P.flatFee);
 
@@ -71,7 +80,9 @@ export function makeBtcSwapDesk(ctx) {
     const tr = await ctx.tracking(notes);
     return notes.filter((n) => tr.get(`${n.txid}:${n.vout}`) === 'tracked').sort((a, b) => (BigInt(b.amount) > BigInt(a.amount) ? 1 : -1));
   }
-  async function available() { return (await lockable()).reduce((s, n) => s + BigInt(n.amount), 0n); }
+  const total = (notes) => notes.reduce((s, n) => s + BigInt(n.amount), 0n);
+  const usable = (a) => a * BigInt(10000 - stuck.cfg.reserveTrackedBps) / 10000n;
+  async function available() { return total(await lockable()); }
 
   async function quote({ amount }) {
     const a = BigInt(amount);
@@ -84,16 +95,61 @@ export function makeBtcSwapDesk(ctx) {
     return { ok: true, quote: q };
   }
 
+  // Persist the terminal state first. A restart between writes repeats only the idempotent ledger update.
+  async function settle(rec) {
+    const tripped = await stuck.intakeLedger.settle(rec.id, rec.phase, rec.doneAt, { autoPause: stuck.cfg.autoPauseOnRefund !== false });
+    if (tripped) alert({ level: 'alert', msg: `stuck desk auto-paused after ${rec.phase} swap; reconcile tracked inventory before resuming`, id: rec.id, phase: rec.phase });
+    await store.put(Object.assign(rec, { settled: true }));
+  }
+
+  async function intakeState(allowNullTracked = false) {
+    const state = await stuck.intakeLedger.state();
+    state.recycle = await stuck.recycler?.stats();
+    state.stuckInventory -= BigInt(state.recycle?.totalRecycled ?? 0);
+    if (state.stuckInventory < 0n) throw new Error('Reconcile stuck inventory');
+    // lockable() already excludes selected inputs. Reserve payouts awaiting selection on either route.
+    state.reservedOut = (await store.list()).reduce((sum, r) =>
+      r.phase === 'accepted' && !r.lockPair ? sum + BigInt(r.offer.out) : sum, 0n);
+    const trackedInventory = allowNullTracked ? await available().catch(() => null) : await available();
+    return { ...state, trackedInventory, paused: paused() };
+  }
+  const price = (outpoint, amount, classification, state) => stuck.quoteLedger.price({ outpoint, amount, classification, state, cfg: stuck.cfg, now: ctx.now });
+  async function stuckQuote({ outpoint, amount }) {
+    const classification = await stuck.intake.classifyNote(outpoint);
+    if (classification.status !== 'stuck') return refuse(classification.status === 'clean' ? 'CLEAN_NOTE_USE_NORMAL_FLOW' : 'UNKNOWN_LINEAGE', 422, { classification });
+    if (amount === undefined) return reply({ ok: true, classification });
+    const q = price(outpoint, amount, classification, await intakeState());
+    const quote = await stuck.quoteLedger.issue({ ...q, asset: strip(P.asset), deskPub, csvHolder: P.csvHolder });
+    return reply({ ok: true, classification, quote });
+  }
+
+  async function stats() {
+    const { trackedInventory, stuckInventory, pending, reservedOut, dailyIntake, day, recentFills, pauseReason, recycle } = await intakeState(true);
+    const c = stuck.cfg, reason = pauseReason || (paused() ? 'operator' : null);
+    const inventory = { tracked: trackedInventory == null ? null : String(trackedInventory), stuck: String(stuckInventory), pending: String(pending), reservedOut: String(reservedOut), dailyIntake: String(dailyIntake), day };
+    const caps = { dailyIntakeCap: String(c.dailyIntakeCap), totalStuckCap: String(c.totalStuckCap), reserveTrackedBps: c.reserveTrackedBps, maxSingleNoteCapacityBps: c.maxSingleNoteCapacityBps };
+    const pricing = { minAmount: String(c.minAmount), maxAmount: String(c.maxAmount), flatFee: String(c.flatFee), minDiscountBps: c.minDiscountBps, maxDiscountBps: c.maxDiscountBps,
+      baseBps: c.baseBps, steps: c.steps, quoteTtlSecs: c.quoteTtlSecs, autoPauseOnRefund: c.autoPauseOnRefund };
+    return reply({ ok: true, paused: !!reason, pauseReason: reason, inventory, caps, pricing, recentFills, ...(recycle && { recycle }) });
+  }
+
   // The holder's offer, checked against the quote and the chain. A refusal is recomputed from the chain each time and stores
   // nothing; a swap already stored answers with its record.
-  function receive({ quoteId, offer }) {
+  function receive({ quoteId, offer }, binding = null) {
     const id = strip((offer && offer.swapId) || '');
     if (!/^[0-9a-f]{72}$/.test(id)) return Promise.resolve({ ok: false, retry: false, why: 'malformed offer: the swap id' });
     return serial(id, async () => {
+      if (stuck) await exclusive(replay);
       const known = await store.get(id);
-      if (known) return { ok: true, rec: known };
+      if (known) {
+        if (!binding) return known.stuck ? refuse('STUCK_NOTE_REJECTED_ON_NORMAL_FLOW') : { ok: true, rec: known };
+        if (!known.stuck || known.quoteId !== quoteId || JSON.stringify(offer) !== JSON.stringify(known.offer)) return refuse('QUOTE_ALREADY_USED', 409);
+        const q = await stuck.quoteLedger.check(quoteId, { ...binding, swapId: id });
+        return reply({ ok: true, swapId: id, phase: known.phase, quoteId, expiresAt: q.expiresAt });
+      }
       const no = (why, retry = false) => ({ ok: false, retry, why });
-      const q = await quotes.get(String(quoteId || ''));
+      if (binding && await halted()) return refuse('DESK_PAUSED', 503);
+      const q = binding ? await stuck.quoteLedger.check(quoteId, binding) : await quotes.get(String(quoteId || ''));
       if (!q) return no('unknown quote');
       if (ctx.now() > q.validUntil) return no('quote expired');
       const l = offer.lock || {};
@@ -113,6 +169,31 @@ export function makeBtcSwapDesk(ctx) {
       const consumed = await btc.crossLaneBlocked(tx);
       if (consumed) return no('a spent note is already consumed on Ethereum: ' + consumed);
       const rec = { v: 1, role: 'desk', id, phase: 'accepted', created: ctx.now(), updated: ctx.now(), quoteId: q.id, offer, csvDesk: P.csvDesk, sessions: [] };
+      if (stuck) {
+        const inputs = chain.noteInputs.map((n) => n.txid + ':' + n.vout);
+        if (!binding && !tx.vin.slice(1).every((i) => S.bindsAllOutputs(i.witness))) return refuse('STUCK_NOTE_REJECTED_ON_NORMAL_FLOW');
+        if (binding && (inputs.length !== 1 || inputs[0] !== q.outpoint)) return refuse('OUTPOINT_MISMATCH', 409);
+        let classification;
+        for (const op of inputs) {
+          classification = await stuck.intake.classifyNote(op, { fresh: !!binding });
+          if (!binding && classification.status !== 'clean') return refuse('STUCK_NOTE_REJECTED_ON_NORMAL_FLOW');
+        }
+        if (binding && (classification.status !== 'stuck' || classification.stuckClass !== q.stuckClass)) return refuse('LINEAGE_CHANGED', 409);
+        return exclusive(async () => {
+          await replay();
+          const s = await intakeState();
+          if (s.paused || s.pauseReason) return refuse('DESK_PAUSED', 503);
+          if (binding) {
+            if (BigInt(price(q.outpoint, q.amount, classification, s).out) < BigInt(q.out) || q.asset !== strip(P.asset) || q.deskPub !== deskPub) return refuse('QUOTE_CHANGED', 409);
+            await stuck.quoteLedger.consume(q.id, { ...binding, outpoint: q.outpoint, swapId: id, pending: { ...rec, stuck: true } });
+            await replay();
+            return reply({ ok: true, swapId: id, phase: rec.phase, quoteId, expiresAt: q.expiresAt });
+          }
+          if (s.reservedOut + BigInt(q.out) > usable(s.trackedInventory)) return no('insufficient tracked reserve');
+          await store.put(rec);
+          return { ok: true, rec };
+        });
+      }
       await store.put(rec);
       return { ok: true, rec };
     });
@@ -148,7 +229,9 @@ export function makeBtcSwapDesk(ctx) {
           const pair = await exclusive(async () => {
             const want = BigInt(rec.offer.out), notes = [];
             let sum = 0n;
-            for (const n of await lockable()) { if (sum >= want) break; notes.push(n); sum += BigInt(n.amount); }
+            const availableNotes = await lockable();
+            if (stuck && want > usable(total(availableNotes))) return null;
+            for (const n of availableNotes) { if (sum >= want) break; notes.push(n); sum += BigInt(n.amount); }
             if (sum < want) return null;
             const p = btc.tx.lockTransfer({ asset: hexToBytes(strip(P.asset)), notes, lock: jointOf(rec), lockAmount: want, rLock: mine(rec).rLock, satsUtxos: await btc.satsUtxos(), feeRate: await btc.feeRate() });
             await save(rec, { lockPair: { txid: p.revealTxid, vout: 0, value: p.revealTx.outputs[0].value, commitTxid: p.commitTxid, commitHex: p.commitHex, revealHex: p.revealHex }, noteInputs: notes.map((n) => ({ txid: n.txid, vout: n.vout })) });
@@ -272,7 +355,9 @@ export function makeBtcSwapDesk(ctx) {
   };
 
   async function tick() {
+    if (stuck) await exclusive(replay);
     for (const rec of await store.list()) {
+      if (stuck && rec.stuck && !rec.settled && TERMINAL.has(rec.phase)) await settle(rec);
       if (TERMINAL.has(rec.phase)) continue;
       const before = rec.phase;
       const next = await step(rec);
@@ -284,9 +369,19 @@ export function makeBtcSwapDesk(ctx) {
   const reply = (body, status = 200) => ({ status, body });
   async function handle({ method, path, body }) {
     try {
+      if (stuck && ['/stuck/stats', '/stuck/quote'].includes(path)) await exclusive(replay);
+      if (stuck && method === 'POST' && ['/quote', '/offer', '/stuck/quote'].includes(path) && await halted()) return refuse('DESK_PAUSED', 503);
+      if (stuck && method === 'GET' && path === '/stuck/stats') return await stats();
+      if (stuck && method === 'POST' && path === '/stuck/quote') return await stuckQuote(body || {});
+      if (stuck && method === 'POST' && path === '/stuck/accept') {
+        if (!body?.offer || typeof body.nonce !== 'string') return refuse('INVALID_OFFER', 400);
+        const r = await receive(body, { nonce: body.nonce });
+        return r.status ? r : refuse('INVALID_OFFER', r.retry ? 503 : 422, { retry: r.retry, why: r.why });
+      }
       if (method === 'GET' && path === '/info') {
         const a = await available().catch(() => null);
-        return reply({ v: 1, deskPub, asset: strip(P.asset), minAmount: String(P.minAmount), maxAmount: String(P.maxAmount), feeBps: P.feeBps, flatFee: String(P.flatFee), csvHolder: P.csvHolder, csvDesk: P.csvDesk, available: a == null ? null : String(a) });
+        return reply({ v: 1, deskPub, asset: strip(P.asset), minAmount: String(P.minAmount), maxAmount: String(P.maxAmount), feeBps: P.feeBps, flatFee: String(P.flatFee), csvHolder: P.csvHolder, csvDesk: P.csvDesk, available: a == null ? null : String(a),
+          ...(stuck && { stuck: { paused: await halted(), quoteTtlSecs: stuck.cfg.quoteTtlSecs, maxDiscountBps: stuck.cfg.maxDiscountBps } }) });
       }
       if (method === 'POST' && path === '/quote') {
         if (!body || !/^\d{1,30}$/.test(String(body.amount))) return reply({ error: 'amount must be a whole number' }, 400);
@@ -296,6 +391,7 @@ export function makeBtcSwapDesk(ctx) {
       if (method === 'POST' && path === '/offer') {
         if (!body || typeof body.quoteId !== 'string' || !body.offer || typeof body.offer !== 'object') return reply({ error: 'quoteId and offer are required' }, 400);
         const r = await receive({ quoteId: body.quoteId, offer: body.offer });
+        if (r.status) return r;
         return reply(r.ok ? { ok: true, phase: r.rec.phase } : { ok: false, retry: !!r.retry, why: r.why });
       }
       const m = /^\/swap\/([0-9a-f]{72})(?:\/(nonce|sign))?$/.exec(path);
@@ -304,7 +400,8 @@ export function makeBtcSwapDesk(ctx) {
       if (m && method === 'POST' && m[2] === 'sign') return await sign(m[1], body);
       return reply({ error: 'not found' }, 404);
     } catch (e) {
-      log({ level: 'error', msg: 'request failed', method, path, error: String((e && e.message) || e).slice(0, 200) });
+      if (stuck && path.startsWith('/stuck/') && e.code && [400, 409, 422, 503].includes(e.status)) return refuse(e.code, e.status);
+      log(stuck ? { level: 'error', msg: 'request failed', method } : { level: 'error', msg: 'request failed', method, path, error: String((e && e.message) || e).slice(0, 200) });
       return reply({ error: 'the desk could not answer' }, 500);
     }
   }
@@ -316,13 +413,16 @@ export function makeBtcSwapDesk(ctx) {
 export function deskClient({ base, fetchImpl = fetch, timeoutMs = 20000 }) {
   const url = base.replace(/\/$/, '');
   const call = async (method, path, body) => {
-    const r = await fetchImpl(url + path, { method, headers: body ? { 'content-type': 'application/json' } : {}, body: body ? JSON.stringify(body) : undefined, signal: AbortSignal.timeout(timeoutMs) });
+    const r = await fetchImpl(url + path, { method, redirect: 'error', credentials: 'omit', referrerPolicy: 'no-referrer', headers: body ? { 'content-type': 'application/json' } : {}, body: body ? JSON.stringify(body) : undefined, signal: AbortSignal.timeout(timeoutMs) });
     const j = await r.json().catch(() => ({}));
-    if (!r.ok && r.status !== 404) throw Object.assign(new Error(j.error || `the desk answered ${r.status}`), { status: r.status });
+    if (!r.ok && r.status !== 404) throw Object.assign(new Error(j.error || `the desk answered ${r.status}`), { status: r.status, code: j.code, classification: j.classification });
     return r.status === 404 ? null : j;
   };
   return {
     info: () => call('GET', '/info'),
+    stuckQuote: ({ outpoint, amount }) => call('POST', '/stuck/quote', { outpoint, amount: amount == null ? undefined : String(amount) }),
+    stuckAccept: (b) => call('POST', '/stuck/accept', b),
+    stuckStats: () => call('GET', '/stuck/stats'),
     quote: (amount) => call('POST', '/quote', { amount: String(amount) }),
     offer: (b) => call('POST', '/offer', b),
     status: (id) => call('GET', `/swap/${id}`),

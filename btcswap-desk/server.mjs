@@ -10,8 +10,13 @@
 //
 // --dry-run answers /info and /quote and checks offers, but keeps its swaps in memory and advances none.
 
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
+
+import { makeLineageCache, makeStuckIntake, parseOutpoint } from './lib/stuck-intake.mjs';
+import { makeQuoteLedger, makeIntakeLedger, validateStuckConfig } from './lib/stuck-pricing.mjs';
+import { buildRecycleTransfer, makeStuckRecycler, validateRecycleConfig } from './lib/stuck-recycler.mjs';
+import { reverseKeyOf, makeReverseInventory } from '../fastbridge-lp/lib/reverse.mjs';
 
 const DRY = process.argv.includes('--dry-run');
 const cfgPath = resolve(process.env.BTCSWAP_DESK_CONFIG || 'btcswap-desk/config.json');
@@ -40,7 +45,7 @@ const key = Uint8Array.from(keyHex.match(/../g).map((x) => parseInt(x, 16)));
 const seed = hmac(sha256, key, new TextEncoder().encode('tacit-btcswap-desk-seed'));
 const data = resolve(C.dataDir || 'btcswap-desk/data');
 
-const tacit = await loadTacit(network);
+const tacit = await loadTacit(network, { livePool: !!C.stuck });
 // as in fastbridge-lp/server.mjs: the wallet module's checkpoints go to a file, and it is built with no location
 globalThis.localStorage = makeFileStorage(resolve(data, 'wallet-cache.json'));
 const savedLocation = Object.getOwnPropertyDescriptor(globalThis, 'location');
@@ -61,16 +66,81 @@ const policy = {
   minConfsFor: (v) => confs.reduce((n, [from, c]) => (BigInt(v) >= from ? c : n), confs[0][1]),
 };
 const alert = (o) => { log(o); if (process.env.BTCSWAP_DESK_ALERT_WEBHOOK) fetch(process.env.BTCSWAP_DESK_ALERT_WEBHOOK, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(o) }).catch(() => {}); };
+const now = () => Math.floor(Date.now() / 1000), inventory = makeOwnNotes({ btc, tacit, asset: C.asset });
+const tracking = makeReflectionTracking({ base: C.apiBase || 'https://tacit-api.onrender.com', pool: ux.pool, network });
+const ledgerStore = (name) => DRY ? makeMemoryStore() : makeFileStore(resolve(data, name), { strict: !!C.stuck });
+const swaps = ledgerStore('swaps');
+function stuckDesk() {
+  const cfg = validateStuckConfig(C.stuck);
+  if (!cfg.c0Outpoints?.length || cfg.c0Outpoints.some((op) => parseOutpoint(op).vout !== 0)) throw new Error('expected etch outpoint');
+  const quoteLedger = makeQuoteLedger({ store: ledgerStore('stuck-quotes'), now }), intakeLedger = makeIntakeLedger({ store: ledgerStore('stuck-intake'), now });
+  const cache = makeLineageCache({ filePath: DRY ? undefined : resolve(data, 'lineage-cache.json') });
+  let tip = 0, until = 0;
+  const fetchTx = async (id) => {
+    const tx = await btc.fetchTx(id), h = tx?.status?.block_height;
+    if (!tx?.status?.confirmed || !Number.isSafeInteger(h) || h <= 0) return null;
+    if (now() >= until || h > tip) { tip = await btc.tip(); until = now() + 30; }
+    return { ...tx, confirmations: tip - h + 1 };
+  };
+  async function fetchTxHex(id) {
+    for (const base of C.btcBases) try {
+      const r = await fetch(base.replace(/\/+$/, '') + '/tx/' + id + '/hex', { signal: AbortSignal.timeout(Math.ceil(cfg.timeBudgetMs / C.btcBases.length)) });
+      if (r.ok) return (await r.text()).trim();
+    } catch {} // Try the next explorer within the walk budget.
+    throw Error('transaction unavailable');
+  }
+  const intake = makeStuckIntake({ ...cfg, asset: C.asset, fetchTx, fetchTxHex, tracking, cache });
+  const isPaused = () => cfg.paused || process.env.BTCSWAP_DESK_PAUSED === '1' || existsSync(resolve(data, 'paused'));
+  setInterval(() => quoteLedger.pruneExpired().catch(() => log({ level: 'warn', msg: 'quote cleanup failed' })), 60000).unref();
+  const setup = { cfg, quoteLedger, intakeLedger, intake, isPaused };
+  if (cfg.recycle === undefined) return setup;
+  const rc = validateRecycleConfig(cfg.recycle), override = rc.reverseAddress && process.env.BTCSWAP_REVERSE_KEY;
+  if (override && !/^[a-f0-9]{64}$/i.test(override)) throw new Error('Invalid reverse key');
+  const priv = override ? Uint8Array.from(Buffer.from(override, 'hex')) : reverseKeyOf(key);
+  const { prims: reverse } = makeBtcWallet({ priv, hrp: network === 'mainnet' ? 'bc' : 'tb' });
+  if (reverse.wallet.address() === btc.address || (rc.reverseAddress && reverse.wallet.address() !== rc.reverseAddress)) throw new Error('Reverse wallet mismatch');
+  if (DRY) return setup;
+  // Only the reverse scanner reads the module wallet. The desk opens its own notes with explicit keys.
+  if (rc.mode !== 'off') Object.assign(tacit.wallet, { priv, pub: reverse.wallet.pub });
+  const halted = async () => isPaused() || !!(await intakeLedger.state()).pauseReason;
+  setup.recycler = makeStuckRecycler({
+    cfg: rc, store: ledgerStore('recycle'), now, intake, tracking, log, alert, isPaused: halted,
+    inventory: { forget: inventory.forget, async notes() {
+      const takes = new Set((await swaps.list()).filter((r) => r.stuck && r.settled && r.phase === 'done').map((r) => r.take.txid));
+      return (await inventory.notes()).filter((n) => n.vout === 0 && takes.has(n.txid));
+    }, async confirmed(id, txid) {
+      const { txid: prev, vout } = parseOutpoint(id);
+      return await btc.outspend(prev, vout) === txid && (await btc.status(txid)).confirmations > 0;
+    } },
+    reverseInventory: makeReverseInventory({ tacit, asset: C.asset.replace(/^0x/, '') }),
+    estimateFeeSats: async () => Math.ceil(750 * await btc.feeRate()),
+    async sendToReverse(note, stage) {
+      const reserved = new Set((await inventory.notes()).map((n) => n.txid + ':' + n.vout));
+      const satsUtxos = (await btc.satsUtxos()).filter((u) => !reserved.has(u.txid + ':' + u.vout));
+      const pair = buildRecycleTransfer({ btc, tacit, asset: C.asset, note, recipientPub: reverse.wallet.pub,
+        feeRate: await btc.feeRate(), satsUtxos, maxMinerFeeSats: rc.maxMinerFeeSats });
+      if (await btc.outspend(note.txid, note.vout) || await btc.crossLaneBlocked({ vin: [{}, note] }) || await halted()) throw new Error('Recycle preflight failed');
+      await stage(pair); await btc.broadcast(pair); return pair.revealTxid;
+    },
+  });
+  return setup;
+}
+const stuck = C.stuck ? stuckDesk() : null;
 const desk = makeBtcSwapDesk({
-  seed, now: () => Math.floor(Date.now() / 1000), policy, btc, log, alert,
-  store: DRY ? makeMemoryStore() : makeFileStore(resolve(data, 'swaps')), quotes: DRY ? makeMemoryStore() : makeFileStore(resolve(data, 'quotes')),
-  inventory: makeOwnNotes({ btc, tacit, asset: C.asset }),
-  tracking: makeReflectionTracking({ base: C.apiBase || 'https://tacit-api.onrender.com', pool: ux.pool, network }),
+  seed, now, stuck, policy, btc, log, alert, inventory, tracking, store: swaps, quotes: ledgerStore('quotes'),
 });
 
-log({ level: 'info', msg: 'btc swap desk', network, dryRun: DRY, bitcoinAddress: btc.address, deskPub: Buffer.from(prims.wallet.pub).toString('hex'), config: cfgPath, data });
+log({ level: 'info', msg: 'btc swap desk', network, dryRun: DRY, ...(!stuck && { bitcoinAddress: btc.address, deskPub: Buffer.from(prims.wallet.pub).toString('hex'), config: cfgPath, data }) });
 desk.available().then((a) => log({ level: 'info', msg: 'tracked TAC on hand', units: String(a) })).catch((e) => log({ level: 'warn', msg: 'could not read the inventory', error: String(e.message || e) }));
 let busy = false;
-if (!DRY) setInterval(async () => { if (busy) return; busy = true; try { await desk.tick(); } catch (e) { log({ level: 'error', msg: 'tick failed', error: String(e.message || e) }); } finally { busy = false; } }, (C.tickSecs ?? 15) * 1000);
-const server = makeHttpServer({ handle: desk.handle, origins: C.origins || [], trustProxy: !!C.trustProxy, kindOf: (m, p) => (p === '/offer' || /\/(nonce|sign)$/.test(p) ? 'offer' : 'default') });
-server.listen(C.port ?? 8788, () => log({ level: 'info', msg: 'listening', port: C.port ?? 8788 }));
+if (!DRY) setInterval(async () => {
+  if (busy) return;
+  try { busy = true; await desk.tick(); await stuck?.recycler?.step(); }
+  catch (e) { log({ level: 'error', msg: 'tick failed', ...(!stuck && { error: String(e.message || e) }) }); }
+  finally { busy = false; }
+}, (C.tickSecs ?? 15) * 1000);
+const server = makeHttpServer({
+  handle: desk.handle, origins: C.origins || [], trustProxy: !!C.trustProxy, limits: stuck?.cfg.rateLimits,
+  kindOf: (m, p) => stuck && p === '/stuck/quote' ? 'stuckQuote' : (stuck && p === '/stuck/accept') || p === '/offer' || /\/(nonce|sign)$/.test(p) ? 'offer' : 'default',
+});
+server.listen(C.port ?? 8788, C.host ?? '127.0.0.1', () => log({ level: 'info', msg: 'listening', port: C.port ?? 8788 }));

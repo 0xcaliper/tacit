@@ -237,8 +237,9 @@ export async function openFast({ T, withKey, ux, priv, pubHex, pins = {}, wallet
   // looked at note by note. `exclude` holds provider ids left out. Resolves to { ok: true, legs, fee, receive, minConfs, cost, high } or
   // { ok: false, why }: 'size' (the providers hold less together), 'notes' (the key's notes cannot be shared out, one lock to a note), 'busy'
   // (a provider did not quote its part, and no other split is left).
-  async function sweepOffer(providers, units, { exclude = new Set() } = {}) {
-    const amount = BigInt(units), client = market.clientFor(null), all = await notes(), free = await client.freeNotes(all), skip = new Set(exclude);
+  async function sweepOffer(providers, units, { exclude = new Set(), only } = {}) {
+    const amount = BigInt(units), client = market.clientFor(null), all = await notes(), skip = new Set(exclude);
+    const free = await client.freeNotes(only ? all.filter((n) => only.has(n.txid + ':' + n.vout)) : all);
     let busy = null;
     for (let round = 0; round < 3; round++) {
       const plans = splitAmount({ amount, providers, exclude: skip });

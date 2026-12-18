@@ -95,17 +95,82 @@ function brMarkLong(el, n, step) {
   lab.classList.add('off');
   $('span', lab)?.insertAdjacentHTML('beforeend', html`<small>${brLongReason(step)}</small>`.s);
 }
-async function bswOffer(box, n) {
-  if (!(await bswMod()).DESK) return;
-  const s = await bswOpen(), q = s ? await s.quote(n.amount).catch(() => null) : null;
-  if (!box.isConnected || !q?.id) return;
-  mount(box, html`<p class="note">Or swap it on Bitcoin for ${fmt(BigInt(q.out), 8, 4)} TAC that bridges in one step, in about a day.</p><button class="btn ghost" type="button" id="br-swapgo">Swap it</button>`);
-  const go = $('#br-swapgo', box);
-  go.onclick = () => busy(go, async () => {
-    await s.start({ txid: n.txid, vout: n.vout, value: n.sats, amount: BigInt(n.amount), blinding: BigInt(n.blinding) }, q);
-    BSW.recs = await s.records();
-    rerender('tac');
+function stuckPanel(box, pub, notes) {
+  const detected = notes.filter((n) => n.deep || BR.deep.has(brId(n)) || /pool exit|unprovable|too long/i.test(n.reason || ''));
+  const field = (id, label, value = '') => html`<label>${label}<div class="amt text"><input id="bsw-${id}" value="${value}" autocomplete="off" spellcheck="false"></div></label>`;
+  const label = (n) => `${fmt(BigInt(n.amount), 8, 8)} TAC · ${short(n.txid, 6)}:${n.vout}`;
+  mount(box, html`<summary>Stuck TAC Desk</summary>
+    <p class="note">Compare fast providers with a desk. Check the desk URL before sharing your note and amount.</p>
+    ${field('url', 'Desk URL (optional)')}<button type="button" class="link" id="bsw-save">Save on this device</button>
+    ${detected.map((n) => html`<button type="button" class="link" data-pick="${brId(n)}">${label(n)}</button>`)}
+    ${field('op', 'Bitcoin outpoint (txid:vout)')}${field('amount', 'TAC amount (leave blank to inspect)')}${field('max', 'Max discount including fees (%)', '5')}
+    ${detected.length > 1 ? html`<p class="note">Allow extra inputs for a split only. Change returns to this wallet.</p>
+      ${detected.map((n) => html`<label class="pick"><input type="checkbox" name="bsw-extra" value="${brId(n)}"><span>${label(n)}</span></label>`)}` : ''}
+    <button class="btn ghost" type="button" id="bsw-check">Check routes</button><div class="status" role="status"></div><div class="rcpt" hidden></div>`);
+  const url = $('#bsw-url', box), op = $('#bsw-op', box), amount = $('#bsw-amount', box), limit = $('#bsw-max', box);
+  const check = $('#bsw-check', box), status = $('.status', box), rc = $('.rcpt', box);
+  let seq = 0, timer;
+  const reset = () => { seq++; clearTimeout(timer); rc.hidden = true; say(status, ''); };
+  box.oninput = (e) => { if (!rc.contains(e.target)) reset(); };
+  box.addEventListener('toggle', async () => { const m = await bswMod(); url.value ||= m.resolveDeskUrl({ search: location.search, storage: localStorage }) || ''; }, { once: true });
+  const pick = (n) => {
+    reset(); box.open = true; op.value = brId(n); amount.value = plain(BigInt(n.amount), 8);
+    for (const e of $$('[name="bsw-extra"]', box)) e.checked = false;
+  };
+  for (const b of $$('[data-pick]', box)) b.onclick = () => pick(detected.find((n) => brId(n) === b.dataset.pick));
+  $('#bsw-save', box).onclick = async () => {
+    const m = await bswMod(), raw = url.value.trim(), base = m.resolveDeskUrl({ override: raw });
+    if (raw && !base) return say(status, 'Use HTTPS or a local HTTP desk.');
+    try {
+      if (base) localStorage.setItem(m.DESK_KEY, base); else localStorage.removeItem(m.DESK_KEY);
+      say(status, base ? 'Desk saved. A URL in the page link takes priority on reload.' : 'Saved desk removed.');
+    } catch { say(status, 'Could not save the desk.'); }
+  };
+  const verdict = (c) => c?.status === 'clean' ? 'Clean note. Use the regular bridge.' : c?.status === 'stuck'
+    ? 'Stuck · ' + (c.stuckClass === 'pool_exit' ? 'shielded pool exit (0x6d)' : c.reason) : 'Cannot verify lineage.';
+  check.onclick = () => busy(check, async () => {
+    reset(); const my = seq, id = op.value.trim(), a = amount.value.trim() ? parseUnits(amount.value, 8) : undefined, max = parseUnits(limit.value, 2);
+    const current = () => my === seq && box.isConnected && S.key?.pubHex === pub;
+    try {
+      const m = await bswMod(), base = m.resolveDeskUrl({ override: url.value.trim() });
+      if (!base && (url.value.trim() || !a)) return say(status, 'Use HTTPS or a local HTTP desk to inspect a note.');
+      if (!/^[a-f0-9]{64}:(0|[1-9][0-9]{0,9})$/.test(id) || a === null || a === 0n) return say(status, 'Check the outpoint and amount.');
+      if (max == null || max > 10000n) return say(status, 'Enter a discount from 0 to 100%.');
+      const s = base && await bswOpen(base);
+      if (!current()) return;
+      if (!a) { const r = await s.stuckQuote(id); return current() && say(status, verdict(r?.classification)); }
+      const outpoints = [...new Set([id, ...$$('[name="bsw-extra"]:checked', box).map((e) => e.value)])];
+      const fast = fastRoute().then((fr) => fr?.exitSession());
+      const route = await m.quoteBestExit({ outpoint: id, outpoints, amount: a, asset: TAC_BTC_ID, maxHaircutBps: Number(max), fast, desks: s ? [s] : [] });
+      if (!current()) return;
+      const best = route.bestOverall, desk = best?.kind === 'desk_autoburn', failed = route.errors.find((e) => e?.classification);
+      if (!best) return say(status, failed ? verdict(failed.classification) : 'No valid quotes. Check liquidity and try again.');
+      const own = () => route.outpoints.map((k) => BR.pub === pub && BR.notes?.find((n) => brId(n) === k && m.canSwapNote(n) && (k !== id || BigInt(n.amount) === a)));
+      const can = own().every(Boolean);
+      say(status, !route.ok ? 'Best quote exceeds your limit.' : !can ? 'Select confirmed, unreserved wallet notes.' : route.errors.length ? 'Some providers could not quote.' : '');
+      mount(rc, html`<div class="kv"><span>${best.label}</span><b>${fmt(best.netEthOut, 8, 8)} TAC on Ethereum</b></div>
+        <div class="kv"><span>Discount incl. fees</span><b>${(best.haircutBps / 100).toFixed(2)}% · ~${best.etaSecs / 60} min</b></div>
+        ${route.eligible.slice(1).map((r) => html`<div class="kv"><span>${r.label}</span><b>${fmt(r.netEthOut, 8, 8)} TAC</b></div>`)}
+        <p class="note">Bitcoin fees apply. Keep this wallet open and preserve browser data.</p>
+        ${desk ? html`<p class="note">Includes a ${fmt(BigInt(best.quote.flatFee), 8, 8)} TAC fee. The desk pays tracked TAC on Bitcoin. Proof can take hours and refunds two days.</p>
+          <label class="pick"><input type="checkbox"><span>Burn the payout to Ethereum at an estimated fee up to 6,000 sats. This is irreversible.</span></label>` : ''}
+        ${can && route.ok ? html`<button class="btn" type="button">Accept and lock TAC · valid until ${new Date(best.expiresAt * 1000).toLocaleTimeString()}</button>` : ''}`);
+      rc.hidden = false; const accept = $('button', rc); if (!accept) return;
+      timer = setTimeout(() => { accept.disabled = true; accept.textContent = 'Expired · check routes again'; }, best.expiresAt * 1000 - Date.now());
+      accept.onclick = () => busy(accept, async () => {
+        const selected = own(), autoBurn = !!$('input', rc)?.checked;
+        if (!current() || rc.hidden || !selected.every(Boolean)) return;
+        reset(); check.disabled = true;
+        try {
+          const notes = selected.map((n) => ({ ...n, value: n.sats, amount: BigInt(n.amount), blinding: BigInt(n.blinding) }));
+          await m.executeBestExit({ route, notes, fast: desk ? null : await fast, deskFor: () => s, autoBurn });
+          if (!desk) { BR.at = 0; return say(status, 'Fast bridge started. Keep this wallet open.'); }
+          await bswTick(true); rerender('tac');
+        } catch (e) { say(status, errText(e)); } finally { check.disabled = false; }
+      });
+    } catch (e) { if (current()) say(status, e.classification ? verdict(e.classification) : errText(e)); }
   });
+  return pick;
 }
 const bswRow = (r) => html`<li class="brr"><span><b class="num">${fmt(BigInt(r.amount), 8, 4)} TAC</b><small>${BSW.say?.(r) || ''}</small></span></li>`;
 const brPrepAdd = (pub, p) => brPrepSet(pub, [...brPreps(pub).filter((x) => x.txid !== p.txid), p]);
@@ -185,6 +250,7 @@ function renderBridgeIn(el) {
     <div class="status" role="status" id="br-status"></div>
     <p class="note">A bridge from Bitcoin needs no Ethereum gas: the relay sends the Ethereum side. The Bitcoin fee is paid in sats from your Bitcoin address. <button class="link" type="button" id="br-addrs">Your addresses and what each is for</button></p>
     </div>
+    <details class="lockmore" id="br-desk"></details>
     <details class="lockmore"><summary>A bridge you started is not listed</summary>
       <p class="note">One started on another device, or in the classic app, is rebuilt from its burn or move transaction and this key.</p>
       <div class="amt text"><input id="br-txid" placeholder="Burn or move transaction id" autocomplete="off" data-lpignore="true" data-1p-ignore data-bwignore="true" data-form-type="other" spellcheck="false" autocapitalize="off" autocorrect="off" aria-label="Burn or move transaction id"></div>
@@ -193,6 +259,7 @@ function renderBridgeIn(el) {
       <button class="btn ghost" type="button" id="br-find">Find it</button>
       <div class="status" role="status" id="br-fstatus"></div>
     </details>`);
+  const pickSwap = stuckPanel($('#br-desk', el), pub, notes);
   if (xoShown(pub, XA.tac) && xbCompact($('#br-back', el), $('#bt-status'), XA.tac) && b?.notes && !notes.length) $('#br-native', el).hidden = true;
   for (const r of $$('#br-re', el)) r.onclick = () => busy(r, async () => { BR.err = null; BR.rv = null; await Promise.allSettled([loadBridge(true), loadBtc(true)]); rerender('tac'); });
   $$('[data-bract]', el).forEach((x) => x.onclick = () => busy(x, (run) => brAct(run, x.dataset.bract, x.dataset.brid)));
@@ -249,7 +316,8 @@ function renderBridgeIn(el) {
           brMarkLong(el, n, bad);
           rc.insertAdjacentHTML('beforeend', html`${bad.tooLong ? html`<a class="btn ghost" href="/fast/">Bridge it with the fast bridge</a>` : ''}<div id="br-swap"></div>`.s);
           if (bad.unprovable) fastTakesAny().then((yes) => { if (yes && my === seq && rc.isConnected && !$('#br-fastlink', rc)) $('#br-swap', rc)?.insertAdjacentHTML('beforebegin', html`<a class="btn ghost" id="br-fastlink" href="/fast/">Bridge it with the fast bridge</a>`.s); });
-          bswOffer($('#br-swap', rc), n).catch(() => {});
+          mount($('#br-swap', rc), html`<button class="btn ghost" type="button">Check the Stuck TAC Desk</button>`);
+          $('#br-swap button', rc).onclick = () => { pickSwap(n); $('#br-desk', el).scrollIntoView({ block: 'nearest' }); };
         }
         if (bad.name === 'reflected' || bad.name === 'old-leaf') {
           const got = await brFree(pub), coins = got && got.coins;

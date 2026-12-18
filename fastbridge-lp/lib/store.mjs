@@ -14,7 +14,7 @@ function writeAtomic(f, text) {
   renameSync(tmp, f);
 }
 
-export function makeFileStore(dir) {
+export function makeFileStore(dir, { strict = false } = {}) {
   mkdirSync(dir, { recursive: true });
   const broken = new Map();
   const path = (id) => {
@@ -24,6 +24,8 @@ export function makeFileStore(dir) {
   return {
     async get(id) {
       const f = path(id);
+      // Never roll a spent quote or an inventory limit back to its backup.
+      if (strict) return existsSync(f) || existsSync(f + '.bak') ? read(f) : null;
       for (const g of [f, f + '.bak']) {
         try { return read(g); } catch (e) { if (e.code !== 'ENOENT' && !(e instanceof SyntaxError)) throw e; }
       }
@@ -40,7 +42,7 @@ export function makeFileStore(dir) {
         try {
           const rec = await this.get(id);
           if (rec) { out.push(rec); broken.delete(id); } else broken.set(id, 'unreadable');
-        } catch (e) { broken.set(id, String((e && e.message) || e).slice(0, 120)); }
+        } catch (e) { if (strict) throw e; broken.set(id, String((e && e.message) || e).slice(0, 120)); }
       }
       return out;
     },

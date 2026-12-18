@@ -61,3 +61,12 @@ export function makeReverseInventory({ tacit, asset, log = () => {} }) {
 
 // `/reverse/...` goes to the reverse service, everything else to the one it had
 export const routed = (forward, reverse) => (req) => (req && typeof req.path === 'string' && req.path.startsWith('/reverse/') ? reverse(req) : forward(req));
+
+// Apply before both HTTP and mailbox routing. Existing forward obligations can still finish.
+export function reverseOnly(handle) {
+  return async (req) => {
+    if (req.method === 'POST' && ['/quote', '/reserve'].includes(req.path)) return { status: 503, body: { error: 'reverse only' } };
+    const r = await handle(req);
+    return req.path === '/info' && r.status === 200 ? { ...r, body: { ...r.body, available: '0' } } : r;
+  };
+}

@@ -26,6 +26,7 @@ let C;
 try { C = applyEnv(JSON.parse(readFileSync(cfgPath, 'utf8'))); if (tethLib.isTeth(C)) C = tethLib.tethConfig(C); else if (pairLib.isPair(C)) C = pairLib.pairConfig(C); } catch (e) { console.error(String((e && e.message) || e)); process.exit(1); }
 // BTC-ETH pair mode (lib/pair.mjs): a provider of Bitcoin for ETH and ETH for Bitcoin, priced from a feed of ETH per BTC, with a key of its own
 const PAIR = pairLib.isPair(C);
+if (C.reverse?.only !== undefined && (typeof C.reverse.only !== 'boolean' || (C.reverse.only && C.reverse.enabled !== true))) throw new Error('reverse.only requires reverse.enabled');
 // tETH mode (lib/teth.mjs): pool ether for tETH locked on Bitcoin, with a key of its own
 const TETH = tethLib.isTeth(C);
 const keyHex = String(process.env.FB_LP_KEY || '').trim().replace(/^0x/, '');
@@ -196,7 +197,7 @@ if (!DRY) setInterval(async () => { if (busy) return; busy = true; try { await s
 // provider's own address, from anyone, is shielded and lent, so topping it up is sending TAC to the address it prints. When the config also names a
 // treasury and what the provider holds free falls under `lowWaterTac`, a chunk is pulled from the treasury (which has approved this key for a limited
 // amount, and can take that back with an approval of 0) and shielded. The key can pull nothing the treasury has not approved.
-if (C.refill !== false && !DRY) {
+if (C.refill !== false && !C.reverse?.only && !DRY) {
   const { makeRefill } = await import('./lib/refill.mjs');
   const { run: runSettle, wrapTopic } = await import('./lib/settle-core.mjs');
   const { settleDeposit } = await import('./lib/shield-core.mjs');
@@ -261,7 +262,7 @@ if (C.refill !== false && !DRY) {
 // of its own, derived from this key: nothing else of this process, or of anyone who lists from the main address, shares its notes or its coins. The pool side
 // is this provider's own, so what users send for it lands where the forward side lends from.
 let handle = service.handle;
-const { reverseOptions } = await import('./lib/reverse.mjs');
+const { reverseOptions, reverseOnly } = await import('./lib/reverse.mjs');
 const ropts = PAIR ? pairLib.pairReverseOptions(C, { rate: () => quoteRate() }, flat ? () => flat.rev() : null) : reverseOptions(C);
 let rside = null;
 if (ropts && DRY) log({ level: 'info', msg: 'dry run: the reverse side is not started' });
@@ -335,6 +336,7 @@ if (flat) {
     try { return { ...r, body: { ...r.body, feeModel: flat.view() } }; } catch (e) { log({ level: 'error', msg: '/info: the fee model could not be read', error: String((e && e.message) || e).slice(0, 160) }); return r; }
   };
 }
+if (C.reverse?.only) handle = reverseOnly(handle);
 const server = makeHttpServer({ handle, origins: C.origins || [], trustProxy: !!C.trustProxy, clientIp: C.clientIp || null, log });
 server.listen(C.port ?? 8787, () => log({ level: 'info', msg: 'listening', port: C.port ?? 8787 }));
 
